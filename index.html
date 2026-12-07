@@ -788,7 +788,21 @@
     .section-sub {
       font-size: 0.98rem;
       color: var(--text-dark-muted);
-      margin-bottom: 18px;
+      margin-bottom: 10px;
+    }
+
+    .one-chance-note {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 16px;
+      margin-bottom: 16px;
+      border-radius: 999px;
+      background: rgba(255, 77, 141, 0.11);
+      border: 1px solid rgba(255, 77, 141, 0.28);
+      color: #b51f62;
+      font-size: 0.88rem;
+      font-weight: 800;
     }
 
     .gifts-arena {
@@ -1038,7 +1052,8 @@
 
       <section class="gifts-section">
         <h2 class="section-heading">🎁 اختاري هديتك!</h2>
-        <p class="section-sub">قدامك 3 هدايا.. اختاري واحدة منهم 😉</p>
+        <p class="section-sub">قدامك 3 هدايا.. اختاري بحرص 😉</p>
+        <div class="one-chance-note">☝️ تنبيه: ليكي محاولة واحدة بس للاختيار!</div>
 
         <div class="gifts-arena" id="gifts-arena">
           <button class="gift-btn gift-outing" id="btn-outing" type="button">
@@ -1346,8 +1361,8 @@
     const blowMeterFill = document.getElementById("blow-meter-fill");
     const partyStage = document.getElementById("party-stage");
 
-    // Progressive dB-scaled margins above calibrated ambient noise floor for candles 1..5
-    const CANDLE_MARGINS = [8, 12, 16, 20, 24];
+    // Progressive dB targets above quiet room floor for candles 1..5
+    const CANDLE_DB_TARGETS = [9, 13, 17, 21, 25];
     const CANDLE_HINTS = [
       "الشمعة 1 من 5 — انفخة خفيفة تطفيها 💨",
       "الشمعة 2 من 5 — أقوى شوية 💨",
@@ -1506,7 +1521,7 @@
             audio: {
               echoCancellation: false,
               noiseSuppression: false,
-              autoGainControl: true
+              autoGainControl: false
             }
           });
         } catch (_) {
@@ -1551,13 +1566,10 @@
         analyser.connect(micSilentGain);
         micSilentGain.connect(micAudioCtx.destination);
 
-        const freqData = new Uint8Array(analyser.frequencyBinCount);
         const supportsFloat = typeof analyser.getFloatTimeDomainData === "function";
         const floatTimeData = supportsFloat ? new Float32Array(analyser.fftSize) : null;
         const byteTimeData = supportsFloat ? null : new Uint8Array(analyser.fftSize);
-
-        const binHz = (micAudioCtx.sampleRate || 48000) / analyser.fftSize;
-        const lowBins = Math.max(4, Math.min(freqData.length, Math.round(1500 / binHz)));
+        const minFloorLimit = supportsFloat ? 0.0008 : 0.008;
 
         micBtn.classList.add("listening");
         micBtn.textContent = "💨 المايك شغال... انفخي!";
@@ -1566,9 +1578,11 @@
         micStatus.textContent = CANDLE_HINTS[initialBlown] || CANDLE_HINTS[0];
 
         const calibrationSamples = [];
-        let noiseFloor = 25;
+        let baselineEnergy = 0.004;
         let calibrated = false;
-        const startTime = Date.now();
+        let audioStartedAt = 0;
+        let smoothedEnergy = 0;
+        let lpState = 0;
         let zeroFramesStart = 0;
         let zeroHintShown = false;
 
@@ -1589,40 +1603,38 @@
           }
 
           let sqSum = 0;
+          let lpSqSum = 0;
           let maxAbs = 0;
+          const len = analyser.fftSize;
+
           if (supportsFloat) {
             analyser.getFloatTimeDomainData(floatTimeData);
-            for (let i = 0; i < floatTimeData.length; i++) {
+            for (let i = 0; i < len; i++) {
               const v = floatTimeData[i];
               const av = Math.abs(v);
               if (av > maxAbs) maxAbs = av;
               sqSum += v * v;
+              lpState += 0.15 * (v - lpState);
+              lpSqSum += lpState * lpState;
             }
           } else {
             analyser.getByteTimeDomainData(byteTimeData);
-            for (let i = 0; i < byteTimeData.length; i++) {
+            for (let i = 0; i < len; i++) {
               const v = (byteTimeData[i] - 128) / 128;
               const av = Math.abs(v);
               if (av > maxAbs) maxAbs = av;
               sqSum += v * v;
+              lpState += 0.15 * (v - lpState);
+              lpSqSum += lpState * lpState;
             }
           }
 
-          const rms = Math.sqrt(sqSum / analyser.fftSize);
-          const db = 20 * Math.log10(Math.max(rms, 1e-5));
-          const rmsDbScore = Math.max(0, Math.min(100, ((db + 80) / 70) * 100));
-
-          analyser.getByteFrequencyData(freqData);
-          let lowSum = 0;
-          for (let i = 0; i < lowBins; i++) lowSum += freqData[i];
-          const lowAvg = lowSum / lowBins;
-          const lowScore = (lowAvg / 255) * 100;
-
-          const level = rmsDbScore * 0.55 + lowScore * 0.45;
+          const rms = Math.sqrt(sqSum / len);
+          const lowRms = Math.sqrt(lpSqSum / len);
+          const instantEnergy = rms * 0.45 + lowRms * 0.55;
           const now = Date.now();
-          const elapsed = now - startTime;
 
-          if (maxAbs === 0 && lowAvg === 0) {
+          if (maxAbs < 1e-6) {
             if (!zeroFramesStart) zeroFramesStart = now;
             if (!zeroHintShown && now - zeroFramesStart > 2500) {
               zeroHintShown = true;
@@ -1635,39 +1647,54 @@
               const b = candles.length - remainingCandles().length;
               micStatus.textContent = CANDLE_HINTS[b] || CANDLE_HINTS[0];
             }
+
+            if (!audioStartedAt) {
+              audioStartedAt = now;
+              smoothedEnergy = instantEnergy;
+            }
           }
+
+          // Fast attack, smooth release so meter rises fast when blowing & drops cleanly when stopping
+          const alpha = instantEnergy > smoothedEnergy ? 0.45 : 0.2;
+          smoothedEnergy = smoothedEnergy * (1 - alpha) + instantEnergy * alpha;
 
           if (!calibrated) {
-            if (elapsed >= 120) {
-              calibrationSamples.push(level);
+            if (audioStartedAt) {
+              const sinceAudio = now - audioStartedAt;
+              if (sinceAudio >= 80 && maxAbs >= 1e-6) {
+                calibrationSamples.push(smoothedEnergy);
+              }
+              if (sinceAudio >= 430 && calibrationSamples.length >= 12) {
+                const sorted = calibrationSamples.slice().sort((a, b) => a - b);
+                baselineEnergy = sorted[Math.floor(sorted.length * 0.3)];
+                calibrated = true;
+              }
             }
-            if (elapsed >= 440 && calibrationSamples.length > 0) {
-              const sorted = calibrationSamples.slice().sort((a, b) => a - b);
-              noiseFloor = sorted[Math.floor(sorted.length * 0.3)];
-              calibrated = true;
-            }
-          } else if (level < noiseFloor) {
-            noiseFloor = noiseFloor * 0.9 + level * 0.1;
+          } else if (smoothedEnergy < baselineEnergy) {
+            baselineEnergy = baselineEnergy * 0.92 + smoothedEnergy * 0.08;
           }
 
-          const blownCount = candles.length - remainingCandles().length;
-          const requiredMargin = CANDLE_MARGINS[Math.min(blownCount, CANDLE_MARGINS.length - 1)];
-          const effectiveFloor = Math.min(noiseFloor, 72);
-          const blowThreshold = Math.min(96, Math.max(10, effectiveFloor + requiredMargin));
-          const resetThreshold = effectiveFloor + (blowThreshold - effectiveFloor) * 0.42;
+          const refFloor = Math.max(minFloorLimit, baselineEnergy);
+          const dbAboveFloor = Math.max(0, 20 * Math.log10(Math.max(smoothedEnergy, refFloor) / refFloor));
 
-          // Align current candle's blowThreshold directly with the white target line at 55%
-          const floorBase = Math.max(0, effectiveFloor * 0.85);
-          const span = Math.max(4, blowThreshold - floorBase);
-          const pct = Math.max(0, Math.min(100, Math.round(((level - floorBase) / span) * 55)));
+          const blownCount = candles.length - remainingCandles().length;
+          const baseTargetDb = CANDLE_DB_TARGETS[Math.min(blownCount, CANDLE_DB_TARGETS.length - 1)];
+          const maxReachableDb = Math.max(12, 20 * Math.log10(0.45 / refFloor));
+          const scale = maxReachableDb < 25 ? maxReachableDb / 25 : 1;
+          const targetDb = baseTargetDb * scale;
+          const resetDb = targetDb * 0.45;
+
+          const pct = calibrated
+            ? Math.max(0, Math.min(100, Math.round((dbAboveFloor / targetDb) * 55)))
+            : 0;
           blowMeterFill.style.width = `${pct}%`;
           setFlameWind(pct);
 
-          if (level < resetThreshold) {
+          if (dbAboveFloor < resetDb) {
             readyForNextPuff = true;
           }
 
-          if (calibrated && level >= blowThreshold && readyForNextPuff && now - lastBlowTime >= COOLDOWN_MS) {
+          if (calibrated && dbAboveFloor >= targetDb && readyForNextPuff && now - lastBlowTime >= COOLDOWN_MS) {
             readyForNextPuff = false;
             lastBlowTime = now;
             extinguishOneCandle();
